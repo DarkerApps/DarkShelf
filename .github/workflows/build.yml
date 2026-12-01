@@ -1,42 +1,19 @@
-# Dark Shelf -> offline Android APK, built entirely on GitHub.
-#
-# Repo layout needed (upload from your phone, nothing else):
-#   dark-shelf-v2.zip            <- the Lovable export, in the repo root
-#   .github/workflows/build.yml  <- this file
-#
-# Run: Actions tab -> "Build Dark Shelf APK" -> Run workflow.
-# Result: a Release (Releases section of the repo) with the APK attached, plus a workflow artifact.
-#
-# SIGNING: uses three repo secrets (Settings > Secrets and variables > Actions):
-#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS
-# Nothing secret is ever stored in the repo. Never change the keystore, or updates won't install.
-
-name: Build Dark Shelf APK
+name: Build Nox Shelf APK
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "*.zip"
-      - ".github/workflows/build.yml"
 
 permissions:
   contents: write
 
 concurrency:
-  group: dark-shelf-apk
+  group: nox-shelf-apk
   cancel-in-progress: true
 
 jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    env:
-      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-
     steps:
       - name: Check out repo
         uses: actions/checkout@v4
@@ -45,7 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           ZIP="$(ls -1 ./*.zip 2>/dev/null | head -n1 || true)"
-          [ -n "$ZIP" ] || { echo "::error::No .zip found in the repo root. Upload dark-shelf-v2.zip there."; exit 1; }
+          [ -n "$ZIP" ] || { echo "::error::No .zip found in the repo root."; exit 1; }
           echo "Using $ZIP"
           rm -rf "$RUNNER_TEMP/unz" app
           mkdir -p "$RUNNER_TEMP/unz"
@@ -54,6 +31,20 @@ jobs:
           [ -n "$PKG" ] || { echo "::error::package.json not found inside the zip."; exit 1; }
           mv "$(dirname "$PKG")" app
           ls -la app
+
+      - name: Rename Android wrapper to Nox Shelf (app ID and label only)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const f = "capacitor.config.json";
+            const c = JSON.parse(fs.readFileSync(f, "utf8"));
+            c.appId = "com.priyamrai.noxshelf";
+            c.appName = "Nox Shelf";
+            fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n");
+          '
+          cat capacitor.config.json
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -79,6 +70,7 @@ jobs:
         working-directory: app
         run: |
           test -f dist/client/index.html || { echo "::error::dist/client/index.html was not generated"; exit 1; }
+          grep -q "<html" dist/client/index.html || { echo "::error::index.html looks empty"; exit 1; }
           ls -la dist/client
 
       - name: Work out version
@@ -111,6 +103,40 @@ jobs:
           APP_VERSION_NAME: ${{ steps.version.outputs.name }}
         run: node scripts/prepare-android.mjs
 
+      - name: Name the Gradle project NoxShelf
+        working-directory: app/android
+        run: |
+          set -e
+          grep -q "rootProject.name" settings.gradle || echo "rootProject.name = 'NoxShelf'" >> settings.gradle
+          grep -n "rootProject.name" settings.gradle
+          grep -rn "app_name\|package_name" app/src/main/res/values/strings.xml
+
+      - name: Prepare signing keys (from existing repo secrets)
+        env:
+          SECRET_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          for v in SECRET_B64 SECRET_PASS SECRET_ALIAS; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Repo secret for $v is missing. Needed: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS."
+              exit 1
+            fi
+          done
+          KS_DIR="$RUNNER_TEMP/ks"
+          mkdir -p "$KS_DIR"
+          KS="$KS_DIR/android.keystore"
+          # Strip stray whitespace / non-ASCII characters that phone copy-paste can add.
+          printf '%s' "$SECRET_B64" | tr -d ' \r\n\t' | base64 -d > "$KS"
+          KS_PASS="$(printf '%s' "$SECRET_PASS" | tr -cd 'A-Za-z0-9')"
+          KS_ALIAS="$(printf '%s' "$SECRET_ALIAS" | tr -cd 'A-Za-z0-9')"
+          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+          echo "KS_FILE=$KS" >> "$GITHUB_ENV"
+          echo "Check: password length=${#KS_PASS} (expected 24), alias='$KS_ALIAS', keystore bytes=$(stat -c %s "$KS")"
+          keytool -list -keystore "$KS" -storepass "$KS_PASS" -alias "$KS_ALIAS" 2>&1 | grep -v JAVA_TOOL | head -3
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -120,47 +146,33 @@ jobs:
           VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
           set -euo pipefail
-          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
-            if [ -z "${!v:-}" ]; then echo "::error::Repo secret $v is missing (Settings > Secrets and variables > Actions)."; exit 1; fi
-          done
           chmod +x gradlew
-          mkdir -p ../../apk-out
           OUT="$GITHUB_WORKSPACE/apk-out"
-          KS="$RUNNER_TEMP/release.keystore"
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS"
-          # Strip invisible/non-ASCII characters that phone copy-paste can add to secrets.
-          export STORE_PASS="$(printf '%s' "$ANDROID_KEYSTORE_PASSWORD" | tr -cd 'A-Za-z0-9')"
-          export KEY_PASS="$STORE_PASS"
-          ALIAS_CLEAN="$(printf '%s' "$ANDROID_KEY_ALIAS" | tr -cd 'A-Za-z0-9')"
-
-          echo "Check: password length=${#STORE_PASS} (expected 24), alias='$ALIAS_CLEAN', keystore bytes=$(stat -c %s "$KS")"
-          keytool -list -keystore "$KS" -storepass "$STORE_PASS" -alias "$ALIAS_CLEAN" 2>&1 | grep -v JAVA_TOOL | head -5 || true
-
+          mkdir -p "$OUT"
           ./gradlew --no-daemon assembleRelease
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
           "$BT/zipalign" -p -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
           "$BT/apksigner" sign \
-            --ks "$KS" \
-            --ks-pass env:STORE_PASS \
-            --ks-key-alias "$ALIAS_CLEAN" \
-            --key-pass env:KEY_PASS \
-            --out "$OUT/dark-shelf-${VERSION_NAME}.apk" \
+            --ks "$KS_FILE" \
+            --ks-pass env:KS_PASS \
+            --ks-key-alias "$KS_ALIAS" \
+            --key-pass env:KS_PASS \
+            --out "$OUT/NoxShelf.apk" \
             "$RUNNER_TEMP/aligned.apk"
-          "$BT/apksigner" verify "$OUT/dark-shelf-${VERSION_NAME}.apk"
-          rm -f "$KS"
+          "$BT/apksigner" verify --print-certs "$OUT/NoxShelf.apk" | head -3
           ls -la "$OUT"
 
       - name: Upload APK as artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dark-shelf-apk-${{ steps.version.outputs.name }}
-          path: apk-out/*.apk
+          name: NoxShelf-apk-${{ steps.version.outputs.name }}
+          path: apk-out/NoxShelf.apk
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: dark-shelf-v${{ steps.version.outputs.name }}
-          name: Dark Shelf ${{ steps.version.outputs.name }}
-          files: apk-out/*.apk
+          tag_name: nox-shelf-v${{ steps.version.outputs.name }}
+          name: Nox Shelf ${{ steps.version.outputs.name }}
+          files: apk-out/NoxShelf.apk
           make_latest: true
