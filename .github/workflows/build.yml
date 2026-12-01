@@ -1,3 +1,11 @@
+# Nox Shelf -> offline Android APK, built entirely on GitHub.
+#
+# Repo needs: the Lovable zip in the repo root + this file at .github/workflows/build.yml
+# Run manually: Actions tab -> "Build Nox Shelf APK" -> Run workflow.
+#
+# SIGNING: uses your existing repo secrets (nothing is stored in the repo):
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS
+
 name: Build Nox Shelf APK
 
 on:
@@ -107,8 +115,8 @@ jobs:
         working-directory: app/android
         run: |
           set -e
-          grep -q "rootProject.name" settings.gradle || echo "rootProject.name = 'NoxShelf'" >> settings.gradle
-          grep -n "rootProject.name" settings.gradle
+          grep -q "rootProject.name" settings.gradle || printf "\nrootProject.name = 'NoxShelf'\n" >> settings.gradle
+          cat settings.gradle
           grep -rn "app_name\|package_name" app/src/main/res/values/strings.xml
 
       - name: Prepare signing keys (from existing repo secrets)
